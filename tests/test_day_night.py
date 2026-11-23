@@ -1,0 +1,274 @@
+"""Test day and night settings through Home Assistant's options and actions."""
+
+import json
+from datetime import UTC, datetime, timedelta
+
+from homeassistant.components.adaptive_lighting.const import DOMAIN
+from homeassistant.components.adaptive_lighting.day_night import CONF_DAY_NIGHT
+from homeassistant.components.light import ATTR_EFFECT, LightEntityFeature
+from homeassistant.const import ATTR_ENTITY_ID
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.config_validation import custom_serializer
+from homeassistant.setup import async_setup_component
+
+from tests.common import MockConfigEntry, async_fire_time_changed
+
+try:
+    from probatio import to_field_list
+except ImportError:
+    from voluptuous_serialize import convert as to_field_list
+
+
+async def _submit(hass, result, user_input):
+    """Submit the values a Home Assistant form sends."""
+    if schema := result.get("data_schema"):
+        json.dumps(to_field_list(schema, custom_serializer=custom_serializer))
+    return await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        user_input=user_input,
+    )
+
+
+async def _open_settings(hass, entry, step):
+    """Open an editor from the existing Adaptive Lighting options."""
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] == FlowResultType.MENU
+    return await _submit(hass, result, {"next_step_id": step})
+
+
+async def test_day_night_editor_round_trip(hass):
+    """Store area and light settings in the existing profile and reopen them."""
+    area = ar.async_get(hass).async_create("Living room")
+    registry = er.async_get(hass)
+    shapes = registry.async_get_or_create("light", "test", "shapes")
+    registry.async_update_entity(shapes.entity_id, area_id=area.id)
+    hass.states.async_set(
+        shapes.entity_id,
+        "off",
+        {"effect_list": ["TV Simulation", "Night"], "supported_color_modes": ["rgb"]},
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Main floor",
+        data={"name": "Main floor"},
+        options={"min_brightness": 12},
+    )
+    entry.add_to_hass(hass)
+    result = await _open_settings(hass, entry, "day_night")
+    day = {"power": "on", "brightness": 70}
+    night = {"power": "on", "brightness": 50}
+    result = await _submit(
+        hass,
+        result,
+        {"lights": ["light.left"], "area": area.id, "day": day, "night": night},
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert entry.options["min_brightness"] == 12
+    expected_settings = {
+        "area": area.id,
+        "day": day,
+        "night": night,
+        "exceptions": {},
+    }
+    assert entry.options[CONF_DAY_NIGHT] == expected_settings
+
+    result = await _open_settings(hass, entry, "day_night_lights")
+    assert set(result["data_schema"].schema["light"].config["include_entities"]) == {
+        "light.left",
+        shapes.entity_id,
+    }
+    result = await _submit(hass, result, {"light": shapes.entity_id})
+    day_fields = result["data_schema"].schema["day"].schema.schema
+    assert day_fields["effect"].config["options"] == ["Night", "TV Simulation"]
+    assert "rgb_color" in day_fields
+    result = await _submit(
+        hass,
+        result,
+        {
+            "day": {
+                "power": "inherit",
+                "effect": "TV Simulation",
+                "rgb_color": [1, 2, 3],
+            },
+            "night": {"power": "inherit"},
+        },
+    )
+    assert result["errors"] == {"base": "color_or_effect"}
+    result = await _submit(
+        hass,
+        result,
+        {
+            "day": {"power": "inherit", "brightness": 40, "effect": "TV Simulation"},
+            "night": {"power": "inherit", "rgb_color": [225, 0, 255]},
+        },
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_DAY_NIGHT]["exceptions"] == {
+        shapes.entity_id: {
+            "day": {"brightness": 40, "effect": "TV Simulation"},
+            "night": {"rgb_color": [225, 0, 255]},
+        },
+    }
+
+    result = await _open_settings(hass, entry, "day_night_lights")
+    result = await _submit(hass, result, {"light": "light.left"})
+    night_fields = result["data_schema"].schema["night"].schema.schema
+    assert "effect" not in night_fields
+    assert "rgb_color" not in night_fields
+    await _submit(
+        hass,
+        result,
+        {"day": {"power": "inherit"}, "night": {"power": "off"}},
+    )
+    assert entry.options[CONF_DAY_NIGHT]["exceptions"]["light.left"]["night"] == {
+        "power": "off",
+    }
+
+    result = await _open_settings(hass, entry, "day_night_lights")
+    result = await _submit(hass, result, {"light": "light.left"})
+    await _submit(
+        hass,
+        result,
+        {"day": {"power": "inherit"}, "night": {"power": "inherit"}},
+    )
+    assert "light.left" not in entry.options[CONF_DAY_NIGHT]["exceptions"]
+    assert hass.states.get(shapes.entity_id).state == "off"
+
+
+async def test_day_night_requires_targets(hass):
+    """Invalid input stays in the editor without saving a profile."""
+    entry = MockConfigEntry(domain=DOMAIN, title="Test", data={"name": "Test"})
+    entry.add_to_hass(hass)
+    result = await _open_settings(hass, entry, "day_night")
+    result = await _submit(
+        hass,
+        result,
+        {"lights": [], "day": {"power": "on"}, "night": {"power": "off"}},
+    )
+    assert result["errors"] == {"base": "required_targets"}
+    assert CONF_DAY_NIGHT not in entry.options
+
+
+async def _test_lights(hass, calls):
+    """Register a light platform substitute that reports real state changes."""
+    attrs = {
+        "supported_features": LightEntityFeature.TRANSITION | LightEntityFeature.EFFECT,
+        "supported_color_modes": ["rgb"],
+        "effect_list": ["TV Simulation", "Night"],
+    }
+
+    async def apply(call):
+        data = dict(call.data)
+        calls.append((call.service, data))
+        light = data[ATTR_ENTITY_ID]
+        previous = hass.states.get(light)
+        hass.states.async_set(
+            light,
+            "off" if call.service == "turn_off" else "on",
+            {
+                **previous.attributes,
+                **{k: v for k, v in data.items() if k != ATTR_ENTITY_ID},
+            },
+            context=call.context,
+        )
+
+    await async_setup_component(hass, "light", {})
+    hass.services.async_register("light", "turn_on", apply)
+    hass.services.async_register("light", "turn_off", apply)
+    for light in ("light.left", "light.right", "light.shapes", "light.strip"):
+        hass.states.async_set(light, "off", attrs)
+
+
+async def test_solar_and_switch_action_share_settings(hass, freezer):
+    """Use one profile for transitions, per-light levels, effect, RGB and the physical switch."""
+    freezer.move_to(datetime(2026, 1, 10, 23, tzinfo=UTC))
+    hass.config.time_zone = "UTC"
+    calls = []
+    await _test_lights(hass, calls)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Main floor",
+        data={"name": "Main floor"},
+        options={
+            "lights": ["light.left", "light.right", "light.shapes", "light.strip"],
+            "sunrise_time": "08:00:00",
+            "sunset_time": "20:00:00",
+            "transition": 10,
+            "initial_transition": 1,
+            "brightness_mode": "linear",
+            CONF_DAY_NIGHT: {
+                "area": None,
+                "day": {"power": "on", "brightness": 80},
+                "night": {"power": "on", "brightness": 30},
+                "exceptions": {
+                    "light.left": {"night": {"power": "off"}},
+                    "light.right": {"night": {"brightness": 50}},
+                    "light.shapes": {
+                        "day": {"effect": "TV Simulation"},
+                        "night": {"effect": "Night"},
+                    },
+                    "light.strip": {"night": {"rgb_color": [225, 0, 255]}},
+                },
+            },
+        },
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert calls == []  # Startup does not switch power on.
+    action_data = {
+        "entity_id": "switch.adaptive_lighting_main_floor",
+        "mode": "turn_on",
+    }
+
+    await hass.services.async_call(
+        DOMAIN,
+        "apply_day_night",
+        action_data,
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get("light.left").state == "off"
+    assert hass.states.get("light.right").attributes["brightness"] == 128
+    assert hass.states.get("light.strip").attributes["rgb_color"] == [225, 0, 255]
+    assert hass.states.get("light.strip").attributes["brightness"] == 76
+    assert all(data.get(ATTR_EFFECT) != "Night" for _, data in calls)
+
+    after_fade = datetime(2026, 1, 10, 23, tzinfo=UTC) + timedelta(seconds=2)
+    freezer.move_to(after_fade)
+    async_fire_time_changed(hass, after_fade)
+    await hass.async_block_till_done()
+    assert hass.states.get("light.shapes").attributes["effect"] == "Night"
+    await hass.services.async_call(
+        DOMAIN,
+        "apply_day_night",
+        action_data,
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get("light.left").attributes["brightness"] == 255
+
+    await hass.services.async_call(
+        DOMAIN,
+        "apply_day_night",
+        {**action_data, "mode": "turn_off"},
+        blocking=True,
+    )
+    assert hass.states.get("light.right").state == "off"
+
+    sunrise = datetime(2026, 1, 11, 8, tzinfo=UTC)
+    freezer.move_to(sunrise)
+    async_fire_time_changed(hass, sunrise)
+    await hass.async_block_till_done()
+    assert hass.states.get("light.left").state == "on"
+    assert hass.states.get("light.left").attributes["transition"] == 10
+
+    sunset = datetime(2026, 1, 11, 20, tzinfo=UTC)
+    freezer.move_to(sunset)
+    async_fire_time_changed(hass, sunset)
+    await hass.async_block_till_done()
+    assert hass.states.get("light.left").state == "off"
+    assert hass.states.get("light.left").attributes["transition"] == 10
+    assert hass.states.get("light.shapes").attributes["effect"] == "Night"

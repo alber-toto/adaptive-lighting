@@ -1,4 +1,14 @@
 {
+  "selector": {
+    "day_night_power": {
+      "options": {
+        "on": "On",
+        "off": "Off",
+        "inherit": "Inherit zone setting",
+        "keep": "Keep current on/off state"
+      }
+    }
+  },
   "title": "Adaptive Lighting",
   "config": {
     "step": {
@@ -22,7 +32,93 @@
     }
   },
   "options": {
+    "abort": {
+      "no_zone_lights": "There are no lights in this zone yet."
+    },
     "step": {
+      "settings": {
+        "title": "Adaptive Lighting options",
+        "menu_options": {
+          "adaptive": "Adaptive settings",
+          "day_night": "Day and night",
+          "day_night_lights": "Light exceptions"
+        }
+      },
+      "day_night": {
+        "title": "Day and night",
+        "description": "Choose an area, specific lights, or both. Lights in the area inherit these settings.",
+        "data": {
+          "area": "Home Assistant area",
+          "lights": "Individual lights"
+        },
+        "sections": {
+          "day": {
+            "name": "Day",
+            "data": {
+              "power": "Power",
+              "brightness": "Target brightness",
+              "rgb_color": "Color"
+            },
+            "data_description": {
+              "brightness": "Leave blank to use the existing Adaptive Lighting settings.",
+              "rgb_color": "Leave blank to let Adaptive Lighting handle the color."
+            }
+          },
+          "night": {
+            "name": "Night",
+            "data": {
+              "power": "Power",
+              "brightness": "Target brightness",
+              "rgb_color": "Color"
+            },
+            "data_description": {
+              "brightness": "Leave blank to use the existing Adaptive Lighting settings.",
+              "rgb_color": "Leave blank to let Adaptive Lighting handle the color."
+            }
+          }
+        }
+      },
+      "day_night_lights": {
+        "title": "Light exceptions",
+        "description": "Choose a light in this profile.",
+        "data": {
+          "light": "Light"
+        }
+      },
+      "day_night_exception": {
+        "title": "Settings for this light",
+        "description": "Editing {light}. Leave all settings inherited to remove its exception.",
+        "sections": {
+          "day": {
+            "name": "Day",
+            "data": {
+              "power": "Power",
+              "brightness": "Target brightness",
+              "effect": "Effect",
+              "rgb_color": "Color"
+            },
+            "data_description": {
+              "brightness": "Leave blank to inherit the zone setting.",
+              "effect": "Choose an effect reported by this light.",
+              "rgb_color": "Leave blank to let Adaptive Lighting handle the color."
+            }
+          },
+          "night": {
+            "name": "Night",
+            "data": {
+              "power": "Power",
+              "brightness": "Target brightness",
+              "effect": "Effect",
+              "rgb_color": "Color"
+            },
+            "data_description": {
+              "brightness": "Leave blank to inherit the zone setting.",
+              "effect": "Choose an effect reported by this light.",
+              "rgb_color": "Leave blank to let Adaptive Lighting handle the color."
+            }
+          }
+        }
+      },
       "init": {
         "title": "Adaptive Lighting options",
         "description": "Configure an Adaptive Lighting component. Option names align with the YAML settings. If you've defined this entry in YAML, no options will appear here. For interactive graphs that demonstrate parameter effects, visit [this web app]({webapp_url}). For further details, see the [official documentation]({docs_url}).",
@@ -108,8 +204,11 @@
       }
     },
     "error": {
+      "required_targets": "Select an area or at least one light.",
+      "unknown_area": "This area no longer exists.",
       "option_error": "Invalid option",
-      "entity_missing": "One or more selected light entities are missing from Home Assistant"
+      "entity_missing": "One or more selected light entities are missing from Home Assistant",
+      "color_or_effect": "Select a color or an effect for each phase."
     }
   },
   "services": {
@@ -292,6 +391,20 @@
         "autoreset_control_seconds": {
           "description": "Automatically reset the manual control after a number of seconds. Set to 0 to disable. ⏲️",
           "name": "autoreset_control_seconds"
+        }
+      }
+    },
+    "apply_day_night": {
+      "name": "Apply day and night",
+      "description": "Use the active day or night settings of an Adaptive Lighting profile.",
+      "fields": {
+        "entity_id": {
+          "name": "Adaptive Lighting profile",
+          "description": "The profile switch."
+        },
+        "mode": {
+          "name": "Action",
+          "description": "Apply the current phase, turn on (or go to full brightness), or turn off."
         }
       }
     }

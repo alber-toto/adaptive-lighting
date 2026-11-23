@@ -40,6 +40,26 @@ apply:
       example: false
       selector:
         boolean: null
+apply_day_night:
+  description: Use the active day or night settings of an Adaptive Lighting profile.
+  fields:
+    entity_id:
+      description: The Adaptive Lighting profile switch.
+      required: true
+      selector:
+        entity:
+          integration: adaptive_lighting
+          domain: switch
+          multiple: true
+    mode:
+      description: Apply the current phase, turn on (or go to full brightness), or turn off.
+      default: apply
+      selector:
+        select:
+          options:
+          - apply
+          - turn_on
+          - turn_off
 set_manual_control:
   description: Mark whether a light is 'manually controlled'.
   fields:

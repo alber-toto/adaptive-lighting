@@ -22,6 +22,7 @@ from homeassistant.components.adaptive_lighting.const import (
     NONE_STR,
     VALIDATION_TUPLES,
 )
+from homeassistant.components.adaptive_lighting.day_night import CONF_DAY_NIGHT
 from homeassistant.config_entries import SOURCE_IMPORT
 from homeassistant.const import CONF_NAME
 from homeassistant.data_entry_flow import FlowResultType, section
@@ -51,6 +52,19 @@ def _advanced_section(result) -> section:
     advanced = result["data_schema"].schema["advanced"]
     assert isinstance(advanced, section)
     return advanced
+
+
+async def _choose_options_step(hass, result, next_step):
+    assert result["type"] == FlowResultType.MENU
+    return await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        user_input={"next_step_id": next_step},
+    )
+
+
+async def _open_adaptive_options(hass, entry_id):
+    result = await hass.config_entries.options.async_init(entry_id)
+    return await _choose_options_step(hass, result, "adaptive")
 
 
 async def test_flow_manual_configuration(hass):
@@ -100,7 +114,7 @@ async def test_options(hass):
 
     await hass.config_entries.async_setup(entry.entry_id)
 
-    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await _open_adaptive_options(hass, entry.entry_id)
     assert result["type"] == FlowResultType.FORM
     assert result["step_id"] == "init"
 
@@ -130,7 +144,7 @@ async def test_options(hass):
 
     # Starting the flow again must load the saved flat options into both parts
     # of the sectioned form.
-    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await _open_adaptive_options(hass, entry.entry_id)
     assert _schema_defaults(result["data_schema"])["min_brightness"] == 12
     assert (
         _schema_defaults(_advanced_section(result).schema)[CONF_INITIAL_TRANSITION]
@@ -148,7 +162,7 @@ async def test_options_schema_has_each_setting_once(hass):
     )
     entry.add_to_hass(hass)
 
-    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await _open_adaptive_options(hass, entry.entry_id)
     schema = result["data_schema"].schema
     advanced = _advanced_section(result)
 
@@ -192,7 +206,7 @@ async def test_incorrect_options(hass, lights):
 
     await hass.config_entries.async_setup(entry.entry_id)
 
-    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await _open_adaptive_options(hass, entry.entry_id)
 
     # Build input with invalid advanced options nested in section
     advanced_data = ADVANCED_DATA.copy()
@@ -338,7 +352,15 @@ async def test_menu_duplicate_instance(hass):
         domain=DOMAIN,
         title="source",
         data={CONF_NAME: "source"},
-        options=source_options,
+        options={
+            **source_options,
+            CONF_DAY_NIGHT: {
+                "area": "living_room",
+                "day": {"power": "on"},
+                "night": {"power": "off"},
+                "exceptions": {},
+            },
+        },
     )
     entry.add_to_hass(hass)
 
@@ -367,5 +389,5 @@ async def test_menu_duplicate_instance(hass):
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert result["title"] == "duplicated"
-    # Duplicated instance should have copied options
+    # Copy adaptive settings without scheduling the same zone twice.
     assert result["options"] == source_options

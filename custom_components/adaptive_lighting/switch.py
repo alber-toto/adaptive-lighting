@@ -8,6 +8,7 @@ import hashlib
 import logging
 import zoneinfo
 from copy import deepcopy
+from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +18,8 @@ import ulid_transform
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
+    ATTR_EFFECT,
+    ATTR_EFFECT_LIST,
     ATTR_RGB_COLOR,
     ATTR_SUPPORTED_COLOR_MODES,
     ATTR_TRANSITION,
@@ -57,13 +60,14 @@ from homeassistant.core import (
     State,
     callback,
 )
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_platform, entity_registry, service
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_component import async_update_entity
 from homeassistant.helpers.event import (
     EventStateChangedData,
     async_call_later,
+    async_track_point_in_utc_time,
     async_track_state_change_event,
     async_track_time_interval,
 )
@@ -83,7 +87,7 @@ from .adaptation_utils import (
     manual_control_event_attribute_to_flags,
     prepare_adaptation_data,
 )
-from .color_and_brightness import SunLightSettings
+from .color_and_brightness import SunEvent, SunLightSettings
 from .const import (
     ADAPT_BRIGHTNESS_SWITCH,
     ADAPT_COLOR_SWITCH,
@@ -148,6 +152,13 @@ from .const import (
     TakeOverControlMode,
     change_switch_settings_schema,
     replace_none_str,
+)
+from .day_night import (
+    CONF_DAY_NIGHT,
+    DayNightSettings,
+    Phase,
+    light_settings,
+    profile_lights,
 )
 from .hass_utils import area_entities, setup_service_call_interceptor
 from .helpers import (
@@ -371,6 +382,12 @@ def _switches_from_service_call(
     raise ServiceValidationError(msg)
 
 
+async def handle_apply_day_night(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Apply the same phase settings used by the scheduled change."""
+    for switch in _switches_from_service_call(hass, call):
+        await switch.async_apply_day_night(call.data["mode"], parent=call.context)
+
+
 async def handle_change_switch_settings(
     switch: AdaptiveSwitch | SimpleSwitch,
     service_call: ServiceCall,
@@ -394,6 +411,7 @@ async def handle_change_switch_settings(
     switch._set_changeable_settings(data=data, defaults=deepcopy(defaults))
     if switch.is_on:
         switch._update_time_interval_listener()
+        switch._schedule_day_night()
 
     _LOGGER.debug(
         "Called 'adaptive_lighting.change_switch_settings' service with '%s'",
@@ -893,6 +911,10 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         self._name = data[CONF_NAME]
         self._interval: timedelta = data[CONF_INTERVAL]
         self._configured_lights: list[str] = list(data[CONF_LIGHTS])
+        self._day_night: DayNightSettings | None = data.pop(CONF_DAY_NIGHT, None)
+        self._cancel_day_night: CALLBACK_TYPE = lambda: None
+        self._pending_effects: dict[str, CALLBACK_TYPE] = {}
+        self._day_night_lock = asyncio.Lock()
         self.lights: list[str] = []
 
         # backup data for use in change_switch_settings "configuration" CONF_USE_DEFAULTS
@@ -1081,7 +1103,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
     def _resolve_lights(self, lights: list[str] | None = None) -> list[str]:
         """Apply this profile's group policy, preserving explicit member targets."""
         if lights is None:
-            lights = self._configured_lights
+            lights = profile_lights(self.hass, self._configured_lights, self._day_night)
         if self._expand_light_groups_flag:
             return _expand_light_groups(self.hass, lights)
         return sorted(set(lights))
@@ -1111,6 +1133,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         assert not self.remove_listeners
 
         self._update_time_interval_listener()
+        self._schedule_day_night()
 
         remove_sleep = async_track_state_change_event(
             self.hass,
@@ -1195,6 +1218,10 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
 
     def _remove_listeners(self) -> None:
         self._remove_interval_listener()
+        self._cancel_day_night()
+        for cancel in self._pending_effects.values():
+            cancel()
+        self._pending_effects.clear()
 
         while self.remove_listeners:
             remove_listener = self.remove_listeners.pop()
@@ -1325,48 +1352,14 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             )
             return None
 
-        # The switch might be off and not have _settings set.
-        self._settings = self._sun_light_settings.get_settings(
-            self.sleep_mode_switch.is_on,
+        service_data = self._light_adaptation_values(
+            light,
             transition,
+            adapt_brightness,
+            adapt_color,
+            prefer_rgb_color,
         )
-
-        # Build service data.
-        service_data: dict[str, Any] = {ATTR_ENTITY_ID: light}
-        features = _supported_features(self.hass, light)
-
-        # Check transition == 0 to fix #378
-        use_transition = "transition" in features and transition > 0
-        if use_transition:
-            service_data[ATTR_TRANSITION] = transition
-
-        if "brightness" in features and adapt_brightness:
-            brightness = round(255 * self._settings["brightness_pct"] / 100)
-            service_data[ATTR_BRIGHTNESS] = brightness
-
-        sleep_rgb = (
-            self.sleep_mode_switch.is_on
-            and self._sun_light_settings.sleep_rgb_or_color_temp == "rgb_color"
-        )
-        if (
-            "color_temp" in features
-            and adapt_color
-            and not (prefer_rgb_color and "color" in features)
-            and not (sleep_rgb and "color" in features)
-            and not (self._settings["force_rgb_color"] and "color" in features)
-        ):
-            _LOGGER.debug("%s: Setting color_temp of light %s", self._name, light)
-            state = self.hass.states.get(light)
-            assert isinstance(state, State)
-            attributes = state.attributes
-            min_kelvin = attributes["min_color_temp_kelvin"]
-            max_kelvin = attributes["max_color_temp_kelvin"]
-            color_temp_kelvin = self._settings["color_temp_kelvin"]
-            color_temp_kelvin = clamp(color_temp_kelvin, min_kelvin, max_kelvin)
-            service_data[ATTR_COLOR_TEMP_KELVIN] = color_temp_kelvin
-        elif "color" in features and adapt_color:
-            _LOGGER.debug("%s: Setting rgb_color of light %s", self._name, light)
-            service_data[ATTR_RGB_COLOR] = self._settings["rgb_color"]
+        use_transition = ATTR_TRANSITION in service_data
 
         required_attrs = [ATTR_RGB_COLOR, ATTR_COLOR_TEMP_KELVIN, ATTR_BRIGHTNESS]
         if not any(attr in service_data for attr in required_attrs):
@@ -1394,6 +1387,351 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             already_applied=already_applied,
         )
 
+    def _light_adaptation_values(
+        self,
+        light: str,
+        transition: float,
+        adapt_brightness: bool,
+        adapt_color: bool,
+        prefer_rgb_color: bool,
+        phase: Phase | None = None,
+    ) -> dict[str, Any]:
+        """Calculate the adaptive attributes without changing the light."""
+        if self._day_night is not None and not self.sleep_mode_switch.is_on:
+            phase = phase or self._phase_and_next_change(dt_util.utcnow())[0]
+        else:
+            phase = None
+
+        # The switch might be off and not have _settings set.
+        self._settings = self._sun_light_settings.get_settings(
+            self.sleep_mode_switch.is_on,
+            transition,
+        )
+
+        # Build service data.
+        service_data: dict[str, Any] = {ATTR_ENTITY_ID: light}
+        features = _supported_features(self.hass, light)
+
+        # Check transition == 0 to fix #378
+        use_transition = "transition" in features and transition > 0
+        if use_transition:
+            service_data[ATTR_TRANSITION] = transition
+
+        if "brightness" in features and adapt_brightness:
+            brightness_pct = self._brightness_for_light(light, transition, phase)
+            brightness = round(255 * brightness_pct / 100)
+            service_data[ATTR_BRIGHTNESS] = brightness
+
+        if phase is not None and self._day_night is not None:
+            style = light_settings(self._day_night, phase, light)
+            if style.get("power") != STATE_OFF and (
+                "rgb_color" in style or "effect" in style
+            ):
+                adapt_color = False
+
+        sleep_rgb = (
+            self.sleep_mode_switch.is_on
+            and self._sun_light_settings.sleep_rgb_or_color_temp == "rgb_color"
+        )
+        if (
+            "color_temp" in features
+            and adapt_color
+            and not (prefer_rgb_color and "color" in features)
+            and not (sleep_rgb and "color" in features)
+            and not (self._settings["force_rgb_color"] and "color" in features)
+        ):
+            _LOGGER.debug("%s: Setting color_temp of light %s", self._name, light)
+            state = self.hass.states.get(light)
+            assert isinstance(state, State)
+            attributes = state.attributes
+            min_kelvin = attributes["min_color_temp_kelvin"]
+            max_kelvin = attributes["max_color_temp_kelvin"]
+            color_temp_kelvin = self._settings["color_temp_kelvin"]
+            color_temp_kelvin = clamp(color_temp_kelvin, min_kelvin, max_kelvin)
+            service_data[ATTR_COLOR_TEMP_KELVIN] = color_temp_kelvin
+        elif "color" in features and adapt_color:
+            _LOGGER.debug("%s: Setting rgb_color of light %s", self._name, light)
+            service_data[ATTR_RGB_COLOR] = self._settings["rgb_color"]
+
+        return service_data
+
+    def _phase_and_next_change(
+        self,
+        now: datetime.datetime,
+    ) -> tuple[Phase, datetime.datetime]:
+        """Use this profile's sunrise and sunset for both controls."""
+        previous, following = self._sun_light_settings.sun.prev_and_next_events(
+            now,
+            horizon_only=True,
+        )
+        phase: Phase = "day" if previous[0] == SunEvent.SUNRISE else "night"
+        return phase, datetime.datetime.fromtimestamp(following[1], tz=datetime.UTC)
+
+    @callback
+    def _schedule_day_night(self, now: datetime.datetime | None = None) -> None:
+        """Schedule the next phase change without applying one on reload."""
+        self._cancel_day_night()
+        if self._day_night is None or not self.is_on:
+            return
+        _, when = self._phase_and_next_change(now or dt_util.utcnow())
+        self._cancel_day_night = async_track_point_in_utc_time(
+            self.hass,
+            self._async_solar_change,
+            when,
+        )
+
+    async def _async_solar_change(self, now: datetime.datetime) -> None:
+        """Apply the new phase, using the existing transition duration."""
+        self._schedule_day_night(now)
+        if self.is_on:
+            await self.async_apply_day_night(
+                "apply",
+                transition=self._transition,
+                now=now,
+            )
+
+    def _brightness_for_light(
+        self,
+        light: str,
+        transition: float,
+        phase: Phase | None,
+    ) -> float:
+        """Use the existing adaptive curve with this light's day and night endpoints."""
+        current = float(self._settings["brightness_pct"])
+        if phase is None or self._day_night is None:
+            return current
+
+        day = light_settings(self._day_night, "day", light)
+        night = light_settings(self._day_night, "night", light)
+        active = day if phase == "day" else night
+        if active.get("power") == STATE_OFF:
+            # An individual light turned on by the user can still adapt normally.
+            return current
+        if day.get("power") == STATE_OFF or night.get("power") == STATE_OFF:
+            return active.get("brightness", current)
+        if "brightness" not in day and "brightness" not in night:
+            return current
+
+        solar = self._sun_light_settings
+        with_endpoints = replace(
+            solar,
+            max_brightness=day.get("brightness", solar.max_brightness),
+            min_brightness=night.get("brightness", solar.min_brightness),
+        )
+        target = with_endpoints.brightness_pct(
+            dt_util.utcnow() + timedelta(seconds=transition),
+            is_sleep=False,
+        )
+        return current if target is None else target
+
+    async def async_apply_day_night(
+        self,
+        mode: str,
+        *,
+        parent: Context | None = None,
+        transition: float | None = None,
+        now: datetime.datetime | None = None,
+    ) -> None:
+        """Apply a profile from a solar event or a physical control."""
+        if (settings := self._day_night) is None:
+            msg = f"{self._name} has no day and night settings"
+            raise ServiceValidationError(msg)
+        transition = self.initial_transition if transition is None else transition
+        async with self._day_night_lock:
+            self._expand_light_groups()
+            phase, _ = self._phase_and_next_change(now or dt_util.utcnow())
+            states = [
+                state
+                for light in self.lights
+                if (state := self.hass.states.get(light)) is not None
+                and state.state in (STATE_ON, STATE_OFF)
+            ]
+            desired = [
+                state
+                for state in states
+                if light_settings(settings, phase, state.entity_id).get("power")
+                != STATE_OFF
+            ]
+            maximum = (
+                mode == "turn_on"
+                and bool(desired)
+                and all(state.state == STATE_ON for state in desired)
+            )
+            results = await asyncio.gather(
+                *(
+                    self._async_apply_day_night_light(
+                        state,
+                        phase,
+                        mode,
+                        maximum,
+                        transition,
+                        parent,
+                    )
+                    for state in states
+                ),
+                return_exceptions=True,
+            )
+            for state, error in zip(states, results, strict=True):
+                if isinstance(error, Exception):
+                    _LOGGER.error(
+                        "%s: could not apply %s settings to %s: %s",
+                        self._name,
+                        phase,
+                        state.entity_id,
+                        error,
+                    )
+                    if not isinstance(error, HomeAssistantError):
+                        raise error
+            if parent is not None and any(
+                isinstance(result, HomeAssistantError) for result in results
+            ):
+                msg = f"{self._name}: one or more lights could not be updated"
+                raise HomeAssistantError(msg)
+
+    async def _async_apply_day_night_light(
+        self,
+        state: State,
+        phase: Phase,
+        mode: str,
+        maximum: bool,
+        transition: float,
+        parent: Context | None,
+    ) -> None:
+        """Apply the resolved settings to one available light."""
+        assert self._day_night is not None
+        light = state.entity_id
+        style = light_settings(self._day_night, phase, light)
+        is_lit = state.state == STATE_ON
+        features = _supported_features(self.hass, light)
+        pending_effect = self._pending_effects.pop(light, None)
+        if pending_effect is not None:
+            pending_effect()
+        context = self.create_context("day_night", parent=parent)
+
+        if mode == "turn_off" or (style.get("power") == STATE_OFF and not maximum):
+            if is_lit:
+                data: dict[str, Any] = {ATTR_ENTITY_ID: light}
+                if "transition" in features and transition > 0:
+                    data[ATTR_TRANSITION] = transition
+                await self.hass.services.async_call(
+                    LIGHT_DOMAIN,
+                    SERVICE_TURN_OFF,
+                    data,
+                    blocking=True,
+                    context=context,
+                )
+            return
+
+        if mode == "apply" and not is_lit and style.get("power") != STATE_ON:
+            return
+
+        self.manager.reset(light)
+        self.manager.clear_proactively_adapting(light)
+        self.manager.set_proactively_adapting(context.id, light)
+
+        data = self._day_night_on_values(light, phase, transition, features, maximum)
+        effect = style.get("effect")
+        if (
+            (maximum and pending_effect is None)
+            or effect not in (state.attributes.get(ATTR_EFFECT_LIST) or [])
+            or effect == state.attributes.get(ATTR_EFFECT)
+        ):
+            effect = None
+
+        delay_effect = effect is not None and not is_lit and ATTR_TRANSITION in data
+        if effect is not None and not delay_effect:
+            data[ATTR_EFFECT] = effect
+
+        self.manager.last_service_data[light] = data
+        self.manager.start_transition_timer(light)
+        await self.hass.services.async_call(
+            LIGHT_DOMAIN,
+            SERVICE_TURN_ON,
+            data,
+            blocking=True,
+            context=context,
+        )
+
+        if maximum and "brightness" in features:
+            self.manager.set_manual_control_attributes(
+                light,
+                LightControlAttributes.BRIGHTNESS,
+            )
+        if effect is not None and delay_effect:
+            self._schedule_effect(light, effect, transition, context)
+
+    def _day_night_on_values(
+        self,
+        light: str,
+        phase: Phase,
+        transition: float,
+        features: set[str],
+        maximum: bool,
+    ) -> dict[str, Any]:
+        """Keep explicit phase attributes ahead of the normal adaptive defaults."""
+        assert self._day_night is not None
+        style = light_settings(self._day_night, phase, light)
+        data = self._light_adaptation_values(
+            light,
+            transition,
+            bool(self.adapt_brightness_switch.is_on),
+            bool(self.adapt_color_switch.is_on) and not maximum,
+            self._prefer_rgb_color,
+            phase,
+        )
+        if "brightness" in features:
+            if maximum:
+                data[ATTR_BRIGHTNESS] = 255
+            elif "brightness" in style and ATTR_BRIGHTNESS not in data:
+                data[ATTR_BRIGHTNESS] = round(255 * style["brightness"] / 100)
+        if not maximum and "rgb_color" in style and "color" in features:
+            data[ATTR_RGB_COLOR] = style["rgb_color"]
+        return data
+
+    @callback
+    def _schedule_effect(
+        self,
+        light: str,
+        effect: str,
+        transition: float,
+        context: Context,
+    ) -> None:
+        """Let lights fade on before applying effects that can power them on."""
+        last_off = self.manager.turn_off_event.get(light)
+
+        async def set_effect(_now: datetime.datetime) -> None:
+            self._pending_effects.pop(light, None)
+            turn_on = self.manager.turn_on_event.get(light)
+            if (
+                self.hass.states.is_state(light, STATE_ON)
+                and self.manager.turn_off_event.get(light) is last_off
+                and (turn_on is None or turn_on.context.id == context.id)
+            ):
+                await self.hass.services.async_call(
+                    LIGHT_DOMAIN,
+                    SERVICE_TURN_ON,
+                    {ATTR_ENTITY_ID: light, ATTR_EFFECT: effect},
+                    blocking=True,
+                    context=context,
+                )
+
+        self._pending_effects[light] = async_call_later(
+            self.hass,
+            transition,
+            set_effect,
+        )
+
+    def _day_night_fading_out(self, light: str) -> bool:
+        """Avoid re-lighting a device that still reports on during its fade."""
+        off = self.manager.turn_off_event.get(light)
+        if off is None or not is_our_context(off.context, "day_night"):
+            return False
+        on = self.manager.turn_on_event.get(light)
+        if on is not None and on.time_fired > off.time_fired:
+            return False
+        seconds = off.data[ATTR_SERVICE_DATA].get(ATTR_TRANSITION, 0)
+        return off.time_fired + timedelta(seconds=seconds) > dt_util.utcnow()
+
     async def _adapt_light(
         self,
         light: str,
@@ -1406,6 +1744,9 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
     ) -> None:
         if (lock := self.manager.turn_off_locks.get(light)) and lock.locked():
             _LOGGER.debug("%s: '%s' is locked", self._name, light)
+            return
+
+        if not force and self._day_night_fading_out(light):
             return
 
         data = await self.prepare_adaptation_data(
@@ -2053,6 +2394,13 @@ class AdaptiveLightingManager:
         single_switch_with_multiple_lights = (
             len(switch_to_eids) == 1 and len(next(iter(switch_to_eids.values()))) > 1
         )
+        if any(
+            switch._day_night is not None and len(targets) > 1
+            for switch, targets in switch_to_eids.items()
+        ):
+            # A shared intercept uses the first light's values for all members.
+            # Let the regular per-light state listeners handle these targets.
+            return {}, entity_ids
         switch_without_multi_light_intercept = not all(mli)
         if more_than_one_switch and switch_without_multi_light_intercept:
             _LOGGER.warning(

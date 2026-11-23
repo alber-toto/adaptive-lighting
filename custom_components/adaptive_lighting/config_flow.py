@@ -17,6 +17,7 @@ from .const import (  # pylint: disable=unused-import
     NONE_STR,
     VALIDATION_TUPLES,
 )
+from .day_night import CONF_DAY_NIGHT, DayNightOptionsFlow
 from .switch import validate
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,7 +49,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 entry_id = user_input["action"]
                 entry = self.hass.config_entries.async_get_entry(entry_id)
                 if entry:
-                    self.source_options = dict(entry.options)
+                    self.source_options = {
+                        key: value
+                        for key, value in entry.options.items()
+                        if key != CONF_DAY_NIGHT
+                    }
             return await self.async_step_wait_for_name()
 
         entries = self._async_current_entries()
@@ -126,7 +131,7 @@ def validate_options(user_input: dict[str, Any], errors: dict[str, str]) -> None
             errors["base"] = "option_error"
 
 
-class OptionsFlowHandler(config_entries.OptionsFlow):
+class OptionsFlowHandler(DayNightOptionsFlow):
     """Handle a option flow for Adaptive Lighting."""
 
     def _flatten_section_input(self, user_input: dict[str, Any]) -> dict[str, Any]:
@@ -139,8 +144,27 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 flat_input[key] = value
         return flat_input
 
+    _editing_adaptive = False
+
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
+        """Open the options menu, or process the existing adaptive form."""
+        if (
+            self._editing_adaptive
+            or self.config_entry.source == config_entries.SOURCE_IMPORT
+        ):
+            return await self.async_step_adaptive(user_input)
+        return await self.async_step_settings()
+
+    async def async_step_settings(self, user_input=None):  # noqa: ARG002
+        """Show the native options menu."""
+        options = ["adaptive", "day_night"]
+        if self._day_night_settings is not None:
+            options.append("day_night_lights")
+        return self.async_show_menu(step_id="settings", menu_options=options)
+
+    async def async_step_adaptive(self, user_input: dict[str, Any] | None = None):
         """Handle options flow with collapsible sections."""
+        self._editing_adaptive = True
         conf = self.config_entry
         data = validate(conf)
         form_data = {**conf.data, **conf.options}
@@ -155,6 +179,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             flat_input = self._flatten_section_input(user_input)
             validate_options(flat_input, errors)
             if not errors:
+                if CONF_DAY_NIGHT in conf.options:
+                    flat_input[CONF_DAY_NIGHT] = conf.options[CONF_DAY_NIGHT]
                 return self.async_create_entry(title="", data=flat_input)
             data.update(flat_input)
             form_data.update(flat_input)

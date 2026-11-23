@@ -1,7 +1,103 @@
 {
+  "selector": {
+    "day_night_power": {
+      "options": {
+        "on": "Encendida",
+        "off": "Apagada",
+        "inherit": "Heredar el ajuste de la zona",
+        "keep": "Mantener el estado actual"
+      }
+    }
+  },
   "title": "Iluminación Adaptativa",
   "options": {
+    "abort": {
+      "no_zone_lights": "Todavía no hay luces en esta zona."
+    },
     "step": {
+      "settings": {
+        "title": "Opciones de Iluminación Adaptativa",
+        "menu_options": {
+          "adaptive": "Ajustes adaptativos",
+          "day_night": "Día y noche",
+          "day_night_lights": "Excepciones por luz"
+        }
+      },
+      "day_night": {
+        "title": "Día y noche",
+        "description": "Elige un área, luces concretas o ambas. Las luces del área heredan estos ajustes.",
+        "data": {
+          "area": "Área de Home Assistant",
+          "lights": "Luces concretas"
+        },
+        "sections": {
+          "day": {
+            "name": "Día",
+            "data": {
+              "power": "Encendido",
+              "brightness": "Brillo objetivo",
+              "rgb_color": "Color"
+            },
+            "data_description": {
+              "brightness": "Déjalo vacío para usar los ajustes actuales de Adaptive Lighting.",
+              "rgb_color": "Déjalo vacío para que Adaptive Lighting ajuste el color."
+            }
+          },
+          "night": {
+            "name": "Noche",
+            "data": {
+              "power": "Encendido",
+              "brightness": "Brillo objetivo",
+              "rgb_color": "Color"
+            },
+            "data_description": {
+              "brightness": "Déjalo vacío para usar los ajustes actuales de Adaptive Lighting.",
+              "rgb_color": "Déjalo vacío para que Adaptive Lighting ajuste el color."
+            }
+          }
+        }
+      },
+      "day_night_lights": {
+        "title": "Excepciones por luz",
+        "description": "Elige una luz de este perfil.",
+        "data": {
+          "light": "Luz"
+        }
+      },
+      "day_night_exception": {
+        "title": "Ajustes de esta luz",
+        "description": "Estás editando {light}. Si dejas todos los ajustes como heredados, se borra su excepción.",
+        "sections": {
+          "day": {
+            "name": "Día",
+            "data": {
+              "power": "Encendido",
+              "brightness": "Brillo objetivo",
+              "effect": "Efecto",
+              "rgb_color": "Color"
+            },
+            "data_description": {
+              "brightness": "Déjalo vacío para usar el ajuste de la zona.",
+              "effect": "Elige un efecto disponible en esta luz.",
+              "rgb_color": "Déjalo vacío para que Adaptive Lighting ajuste el color."
+            }
+          },
+          "night": {
+            "name": "Noche",
+            "data": {
+              "power": "Encendido",
+              "brightness": "Brillo objetivo",
+              "effect": "Efecto",
+              "rgb_color": "Color"
+            },
+            "data_description": {
+              "brightness": "Déjalo vacío para usar el ajuste de la zona.",
+              "effect": "Elige un efecto disponible en esta luz.",
+              "rgb_color": "Déjalo vacío para que Adaptive Lighting ajuste el color."
+            }
+          }
+        }
+      },
       "init": {
         "title": "Configuración de la Iluminación Adaptativa",
         "data_description": {
@@ -59,8 +155,11 @@
       }
     },
     "error": {
+      "required_targets": "Selecciona un área o al menos una luz.",
+      "unknown_area": "Esta área ya no existe.",
       "option_error": "Opción no válida",
-      "entity_missing": "Una o más entidades de luz seleccionadas no se encuentran en Home Assistant"
+      "entity_missing": "Una o más entidades de luz seleccionadas no se encuentran en Home Assistant",
+      "color_or_effect": "Elige un color o un efecto para cada franja."
     }
   },
   "services": {
@@ -195,6 +294,20 @@
         }
       },
       "description": "Señala si una luz está 'controlada manualmente'."
+    },
+    "apply_day_night": {
+      "name": "Aplicar día y noche",
+      "description": "Usa los ajustes vigentes de día o de noche de un perfil de Iluminación Adaptativa.",
+      "fields": {
+        "entity_id": {
+          "name": "Perfil de Iluminación Adaptativa",
+          "description": "El interruptor del perfil."
+        },
+        "mode": {
+          "name": "Acción",
+          "description": "Aplica la franja actual, enciende (o sube al máximo) o apaga."
+        }
+      }
     }
   },
   "config": {

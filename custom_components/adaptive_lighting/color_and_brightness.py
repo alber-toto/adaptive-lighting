@@ -230,12 +230,15 @@ class SunEvents:
     def prev_and_next_events(
         self,
         dt: datetime.datetime,
+        *,
+        horizon_only: bool = False,
     ) -> list[tuple[SunEvent, float]]:
         """Get the previous and next sun event."""
         events = [
             event
             for days in [-1, 0, 1]
             for event in self.sun_events(dt + timedelta(days=days))
+            if not horizon_only or event[0] in (SunEvent.SUNRISE, SunEvent.SUNSET)
         ]
         events = sorted(events, key=lambda x: x[1])
         i_now = bisect.bisect([ts for _, ts in events], dt.timestamp())

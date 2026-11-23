@@ -7,7 +7,7 @@ from typing import Any
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
 from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
-from homeassistant.const import CONF_SOURCE, Platform
+from homeassistant.const import ATTR_ENTITY_ID, CONF_SOURCE, Platform
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.helpers import service
 
@@ -17,6 +17,7 @@ from .const import (
     CONF_NAME,
     DOMAIN,
     SERVICE_APPLY,
+    SERVICE_APPLY_DAY_NIGHT,
     SERVICE_CHANGE_SWITCH_SETTINGS,
     SERVICE_SET_MANUAL_CONTROL,
     SET_MANUAL_CONTROL_SCHEMA,
@@ -25,6 +26,7 @@ from .const import (
     change_switch_settings_schema,
 )
 from .switch import (
+    handle_apply_day_night,
     handle_apply_service,
     handle_change_switch_settings,
     handle_set_manual_control_service,
@@ -65,6 +67,20 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         service=SERVICE_APPLY,
         service_func=partial(handle_apply_service, hass),
         schema=apply_service_schema(),
+    )
+
+    hass.services.async_register(
+        domain=DOMAIN,
+        service=SERVICE_APPLY_DAY_NIGHT,
+        service_func=partial(handle_apply_day_night, hass),
+        schema=vol.Schema(
+            {
+                vol.Required(ATTR_ENTITY_ID): cv.entity_ids,
+                vol.Optional("mode", default="apply"): vol.In(
+                    ("apply", "turn_on", "turn_off"),
+                ),
+            },
+        ),
     )
 
     hass.services.async_register(
