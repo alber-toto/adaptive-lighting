@@ -1552,6 +1552,11 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
                 if light_settings(settings, phase, state.entity_id).get("power")
                 != STATE_OFF
             ]
+            manual_override = mode == "turn_on" and not desired
+            if manual_override:
+                # A phase can intentionally turn off the entire zone. The on button
+                # must still provide light when explicitly requested.
+                desired = states
             maximum = (
                 mode == "turn_on"
                 and bool(desired)
@@ -1562,7 +1567,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
                     self._async_apply_day_night_light(
                         state,
                         phase,
-                        mode,
+                        "manual_on" if manual_override else mode,
                         maximum,
                         transition,
                         parent,
@@ -1608,7 +1613,9 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             pending_effect()
         context = self.create_context("day_night", parent=parent)
 
-        if mode == "turn_off" or (style.get("power") == STATE_OFF and not maximum):
+        if mode == "turn_off" or (
+            style.get("power") == STATE_OFF and not maximum and mode != "manual_on"
+        ):
             if is_lit:
                 data: dict[str, Any] = {ATTR_ENTITY_ID: light}
                 if "transition" in features and transition > 0:

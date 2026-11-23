@@ -272,3 +272,48 @@ async def test_solar_and_switch_action_share_settings(hass, freezer):
     assert hass.states.get("light.left").state == "off"
     assert hass.states.get("light.left").attributes["transition"] == 10
     assert hass.states.get("light.shapes").attributes["effect"] == "Night"
+
+
+async def test_on_button_can_override_a_phase_with_all_lights_off(hass, freezer):
+    """A scheduled all-off phase still permits a deliberate manual turn-on."""
+    freezer.move_to(datetime(2026, 1, 11, 12, tzinfo=UTC))
+    hass.config.time_zone = "UTC"
+    calls = []
+    await _test_lights(hass, calls)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="Kitchen",
+        data={"name": "Kitchen"},
+        options={
+            "lights": ["light.left", "light.right"],
+            "sunrise_time": "08:00:00",
+            "sunset_time": "20:00:00",
+            CONF_DAY_NIGHT: {
+                "area": None,
+                "day": {"power": "off"},
+                "night": {"power": "on", "brightness": 30},
+                "exceptions": {},
+            },
+        },
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    target = {"entity_id": "switch.adaptive_lighting_kitchen"}
+    await hass.services.async_call(
+        DOMAIN,
+        "apply_day_night",
+        {**target, "mode": "turn_on"},
+        blocking=True,
+    )
+    assert hass.states.is_state("light.left", "on")
+    assert hass.states.is_state("light.right", "on")
+
+    await hass.services.async_call(
+        DOMAIN,
+        "apply_day_night",
+        {**target, "mode": "apply"},
+        blocking=True,
+    )
+    assert hass.states.is_state("light.left", "off")
+    assert hass.states.is_state("light.right", "off")
