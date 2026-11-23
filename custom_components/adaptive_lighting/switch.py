@@ -63,6 +63,7 @@ from homeassistant.core import (
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_platform, entity_registry, service
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_component import async_update_entity
 from homeassistant.helpers.event import (
     EventStateChangedData,
@@ -169,6 +170,14 @@ from .helpers import (
     int_to_base36,
     remove_vowels,
     short_hash,
+)
+from .temperature_rule import (
+    CONF_TEMPERATURE_RULE,
+    SIGNAL_TEMPERATURE_RULE,
+    TemperatureRule,
+    TemperatureRules,
+    async_temperature_rules,
+    temperature_rule_matches,
 )
 
 if TYPE_CHECKING:
@@ -560,6 +569,7 @@ async def async_setup_entry(
         sleep_mode_switch,
         adapt_color_switch,
         adapt_brightness_switch,
+        await async_temperature_rules(hass),
     )
 
     data[config_entry.entry_id][SLEEP_MODE_SWITCH] = sleep_mode_switch
@@ -898,6 +908,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         sleep_mode_switch: SimpleSwitch,
         adapt_color_switch: SimpleSwitch,
         adapt_brightness_switch: SimpleSwitch,
+        temperature_rules: TemperatureRules,
     ) -> None:
         """Initialize the Adaptive Lighting switch."""
         # Set attributes that can't be modified during runtime
@@ -917,6 +928,12 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         self._cancel_day_night: CALLBACK_TYPE = lambda: None
         self._pending_effects: dict[str, CALLBACK_TYPE] = {}
         self._day_night_lock = asyncio.Lock()
+        self._temperature_rules = temperature_rules
+        self._personal_temperature_rule: TemperatureRule | None = data.pop(
+            CONF_TEMPERATURE_RULE,
+            None,
+        )
+        self._cancel_temperature_sensor: CALLBACK_TYPE = lambda: None
         self.lights: list[str] = []
 
         # backup data for use in change_switch_settings "configuration" CONF_USE_DEFAULTS
@@ -1144,7 +1161,47 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         )
 
         self.remove_listeners.append(remove_sleep)
+        self.remove_listeners.append(
+            async_dispatcher_connect(
+                self.hass,
+                SIGNAL_TEMPERATURE_RULE,
+                self._async_temperature_sharing_changed,
+            ),
+        )
+        self._watch_temperature_sensor()
         self._expand_light_groups()
+
+    @callback
+    def _watch_temperature_sensor(self) -> None:
+        """Listen to the source of whichever rule is currently active."""
+        self._cancel_temperature_sensor()
+        self._cancel_temperature_sensor = lambda: None
+        if rule := self._temperature_rules.effective(self._personal_temperature_rule):
+            self._cancel_temperature_sensor = async_track_state_change_event(
+                self.hass,
+                rule["entity_id"],
+                self._async_temperature_sensor_changed,
+            )
+
+    async def _async_temperature_sharing_changed(self) -> None:
+        if self.is_on:
+            self._watch_temperature_sensor()
+            await self._async_update_at_interval_action()
+
+    async def _async_temperature_sensor_changed(
+        self,
+        event: Event[EventStateChangedData],
+    ) -> None:
+        """Refresh adaptation only when the condition changes result."""
+        rule = self._temperature_rules.effective(self._personal_temperature_rule)
+        if (
+            self.is_on
+            and rule is not None
+            and rule["entity_id"] == event.data["entity_id"]
+            and temperature_rule_matches(self.hass, rule, event.data["old_state"])
+            != temperature_rule_matches(self.hass, rule, event.data["new_state"])
+        ):
+            await self._async_update_at_interval_action()
 
     def _stagger_offset(self, adaptation_interval: timedelta) -> timedelta:
         """Return a stable relative delay to spread periodic updates.
@@ -1221,6 +1278,8 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
     def _remove_listeners(self) -> None:
         self._remove_interval_listener()
         self._cancel_day_night()
+        self._cancel_temperature_sensor()
+        self._cancel_temperature_sensor = lambda: None
         for cancel in self._pending_effects.values():
             cancel()
         self._pending_effects.clear()
@@ -1405,10 +1464,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             phase = None
 
         # The switch might be off and not have _settings set.
-        self._settings = self._sun_light_settings.get_settings(
-            self.sleep_mode_switch.is_on,
-            transition,
-        )
+        self._settings = self._adaptive_settings(transition)
 
         # Build service data.
         service_data: dict[str, Any] = {ATTR_ENTITY_ID: light}
@@ -1426,7 +1482,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
 
         if phase is not None and self._day_night is not None:
             style = light_settings(self._day_night, phase, light)
-            if style.get("power") != STATE_OFF and (
+            if style.get("power") not in OFF_POWER_STATES and (
                 "rgb_color" in style or "effect" in style
             ):
                 adapt_color = False
@@ -1456,6 +1512,26 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             service_data[ATTR_RGB_COLOR] = self._settings["rgb_color"]
 
         return service_data
+
+    def _adaptive_settings(self, transition: float) -> dict[str, Any]:
+        """Respect the temperature rule without changing the profile's solar settings."""
+        solar = self._sun_light_settings
+        sleep = self.sleep_mode_switch.is_on
+        rule = self._temperature_rules.effective(self._personal_temperature_rule)
+        if (
+            not sleep
+            and rule is not None
+            and temperature_rule_matches(
+                self.hass, rule, self.hass.states.get(rule["entity_id"])
+            )
+        ):
+            fixed = {
+                "minimum": solar.min_color_temp,
+                "maximum": solar.max_color_temp,
+                "custom": rule["kelvin"],
+            }[rule["target"]]
+            solar = replace(solar, min_color_temp=fixed, max_color_temp=fixed)
+        return solar.get_settings(sleep, transition)
 
     def _phase_and_next_change(
         self,
@@ -1890,12 +1966,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             force,
         )
         assert self.is_on
-        self._settings.update(
-            self._sun_light_settings.get_settings(
-                self.sleep_mode_switch.is_on,
-                transition,
-            ),
-        )
+        self._settings.update(self._adaptive_settings(transition))
         self.async_write_ha_state()
 
         if not force and self._only_once:

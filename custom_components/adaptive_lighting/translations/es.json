@@ -1,5 +1,18 @@
 {
   "selector": {
+    "temperature_rule_comparison": {
+      "options": {
+        "below": "Inferior a",
+        "at_least": "Igual o superior a"
+      }
+    },
+    "temperature_rule_target": {
+      "options": {
+        "minimum": "Mínima del perfil",
+        "maximum": "Máxima del perfil",
+        "custom": "Temperatura personalizada"
+      }
+    },
     "day_night_power": {
       "options": {
         "on": "Encendida",
@@ -20,8 +33,32 @@
         "title": "Opciones de Iluminación Adaptativa",
         "menu_options": {
           "adaptive": "Ajustes adaptativos",
+          "temperature_rule": "Regla de temperatura de color",
           "day_night": "Día y noche",
           "day_night_lights": "Excepciones por luz"
+        }
+      },
+      "temperature_rule": {
+        "title": "Regla de temperatura de color",
+        "description": "Fija la temperatura de color mientras se cumple la condición. Deja la entidad vacía para desactivar la regla.",
+        "data": {
+          "shared": "Compartir con todos los perfiles",
+          "entity_id": "Entidad de temperatura",
+          "read_attribute": "Leer un atributo concreto",
+          "comparison": "Cuando la lectura sea",
+          "threshold": "Umbral de temperatura",
+          "target": "Temperatura de color que se aplicará",
+          "kelvin": "Temperatura de color personalizada"
+        },
+        "data_description": {
+          "shared": "Al desactivarlo, cada perfil recupera su regla individual guardada.",
+          "kelvin": "Solo se aplica si eliges Temperatura personalizada."
+        }
+      },
+      "temperature_attribute": {
+        "title": "Atributo de temperatura",
+        "data": {
+          "attribute": "Atributo de la entidad"
         }
       },
       "day_night": {

@@ -8,6 +8,10 @@ from homeassistant.components.adaptive_lighting.day_night import (
     CONF_DAY_NIGHT,
     POWER_OFF_ALWAYS,
 )
+from homeassistant.components.adaptive_lighting.temperature_rule import (
+    CONF_TEMPERATURE_RULE,
+    async_temperature_rules,
+)
 from homeassistant.components.light import ATTR_EFFECT, LightEntityFeature
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.data_entry_flow import FlowResultType
@@ -341,3 +345,125 @@ async def test_on_button_can_override_a_phase_with_all_lights_off(hass, freezer)
     )
     assert hass.states.is_state("light.left", "off")
     assert hass.states.is_state("light.right", "off")
+
+
+async def test_temperature_rule_uses_attribute_and_restores_individual_rules(
+    hass, freezer
+):
+    """Share a weather attribute and restore each profile's own color setting."""
+    freezer.move_to(datetime(2026, 1, 11, 12, tzinfo=UTC))
+    hass.config.time_zone = "UTC"
+    hass.states.async_set("sensor.patio", "59", {"unit_of_measurement": "°F"})
+    hass.states.async_set(
+        "weather.house", "cloudy", {"temperature": 13, "temperature_unit": "°C"}
+    )
+    calls = []
+    await _test_lights(hass, calls)
+    entries = []
+    for name, light, kelvin, min_kelvin, max_kelvin in (
+        ("Kitchen", "light.left", 2300, 2000, 5400),
+        ("Bedroom", "light.right", 3100, 2200, 5000),
+    ):
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            title=name,
+            data={"name": name},
+            options={
+                "lights": [light],
+                "min_color_temp": min_kelvin,
+                "max_color_temp": max_kelvin,
+                CONF_TEMPERATURE_RULE: {
+                    "entity_id": "sensor.patio",
+                    "comparison": "below",
+                    "threshold": 20,
+                    "target": "custom",
+                    "kelvin": kelvin,
+                },
+            },
+        )
+        entry.add_to_hass(hass)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        entries.append(entry)
+    await hass.async_block_till_done()
+    kitchen, bedroom = entries
+
+    def targets():
+        return [
+            hass.states.get(
+                f"switch.adaptive_lighting_{entry.title.lower()}"
+            ).attributes["color_temp_kelvin"]
+            for entry in entries
+        ]
+
+    assert targets() == [2300, 3100]
+    result = await _open_settings(hass, kitchen, "temperature_rule")
+    result = await _submit(
+        hass,
+        result,
+        {
+            "entity_id": "weather.house",
+            "shared": True,
+            "read_attribute": True,
+            "comparison": "below",
+            "threshold": 20,
+            "target": "custom",
+            "kelvin": 2700,
+        },
+    )
+    assert result["step_id"] == "temperature_attribute"
+    assert (
+        result["data_schema"].schema["attribute"].config["entity_id"] == "weather.house"
+    )
+    await _submit(hass, result, {"attribute": "temperature"})
+    await hass.async_block_till_done()
+    assert targets() == [2700, 2700]
+    assert calls == []  # Changing the temperature rule never turns lights on.
+
+    hass.states.async_set(
+        "weather.house", "cloudy", {"temperature": 20, "temperature_unit": "°C"}
+    )
+    await hass.async_block_till_done()
+    assert all(target > 2700 for target in targets())
+
+    result = await _open_settings(hass, bedroom, "temperature_rule")
+    assert (
+        next(key for key in result["data_schema"].schema if key == "shared").default()
+        is True
+    )
+    await _submit(
+        hass,
+        result,
+        {
+            "entity_id": "weather.house",
+            "shared": False,
+            "read_attribute": True,
+            "comparison": "below",
+            "threshold": 20,
+            "target": "custom",
+            "kelvin": 2700,
+        },
+    )
+    await hass.async_block_till_done()
+    assert targets() == [2300, 3100]
+    assert kitchen.options[CONF_TEMPERATURE_RULE]["kelvin"] == 2300
+    assert bedroom.options[CONF_TEMPERATURE_RULE]["kelvin"] == 3100
+
+    rules = await async_temperature_rules(hass)
+    shared = {
+        "entity_id": "weather.house",
+        "attribute": "temperature",
+        "comparison": "at_least",
+        "threshold": 20,
+        "kelvin": 2700,
+    }
+    await rules.async_set_shared({**shared, "target": "maximum"}, shared=True)
+    await hass.async_block_till_done()
+    assert targets() == [5400, 5000]
+
+    await rules.async_set_shared({**shared, "target": "minimum"}, shared=True)
+    await hass.async_block_till_done()
+    assert targets() == [2000, 2200]
+
+    hass.states.async_set("weather.house", "unavailable")
+    await hass.async_block_till_done()
+    assert all(target > 2700 for target in targets())

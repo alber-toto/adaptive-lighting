@@ -7,7 +7,18 @@ import voluptuous as vol
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.const import CONF_NAME
 from homeassistant.core import callback
-from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig
+from homeassistant.helpers.selector import (
+    AttributeSelector,
+    AttributeSelectorConfig,
+    BooleanSelector,
+    EntitySelector,
+    EntitySelectorConfig,
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
+)
 
 from .const import (  # pylint: disable=unused-import
     BASIC_OPTIONS,
@@ -19,6 +30,11 @@ from .const import (  # pylint: disable=unused-import
 )
 from .day_night import CONF_DAY_NIGHT, DayNightOptionsFlow
 from .switch import validate
+from .temperature_rule import (
+    CONF_TEMPERATURE_RULE,
+    TemperatureRule,
+    async_temperature_rules,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -157,10 +173,142 @@ class OptionsFlowHandler(DayNightOptionsFlow):
 
     async def async_step_settings(self, user_input=None):  # noqa: ARG002
         """Show the native options menu."""
-        options = ["adaptive", "day_night"]
+        options = ["adaptive", "temperature_rule", "day_night"]
         if self._day_night_settings is not None:
             options.append("day_night_lights")
         return self.async_show_menu(step_id="settings", menu_options=options)
+
+    async def async_step_temperature_rule(
+        self, user_input: dict[str, Any] | None = None
+    ):
+        """Choose the source, threshold and fixed color temperature."""
+        rules = await async_temperature_rules(self.hass)
+        personal = self.config_entry.options.get(CONF_TEMPERATURE_RULE)
+        current = rules.effective(personal) or {}
+        if user_input is not None:
+            shared = user_input["shared"]
+            if rules.shared and not shared:
+                await rules.async_set_shared(None, shared=False)
+                return self.async_create_entry(title="", data=self.config_entry.options)
+
+            entity_id = user_input.get("entity_id")
+            rule = (
+                TemperatureRule(
+                    entity_id=entity_id,
+                    comparison=user_input["comparison"],
+                    threshold=user_input["threshold"],
+                    target=user_input["target"],
+                    kelvin=round(user_input["kelvin"]),
+                )
+                if entity_id
+                else None
+            )
+            if rule and (
+                user_input["read_attribute"] or entity_id.startswith("weather.")
+            ):
+                self._pending_temperature_rule = (shared, rule)
+                self._suggested_temperature_attribute = (
+                    current.get("attribute")
+                    if current.get("entity_id") == entity_id
+                    else None
+                ) or ("temperature" if entity_id.startswith("weather.") else None)
+                return await self.async_step_temperature_attribute()
+            return await self._save_temperature_rule(shared, rule)
+
+        source = vol.Optional(
+            "entity_id",
+            description={"suggested_value": current["entity_id"]}
+            if "entity_id" in current
+            else None,
+        )
+        return self.async_show_form(
+            step_id="temperature_rule",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("shared", default=rules.shared): BooleanSelector(),
+                    source: EntitySelector(
+                        EntitySelectorConfig(domain=["sensor", "weather", "climate"]),
+                    ),
+                    vol.Required(
+                        "read_attribute", default=bool(current.get("attribute"))
+                    ): BooleanSelector(),
+                    vol.Required(
+                        "comparison", default=current.get("comparison", "below")
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=["below", "at_least"],
+                            translation_key="temperature_rule_comparison",
+                        ),
+                    ),
+                    vol.Required(
+                        "threshold", default=current.get("threshold", 20)
+                    ): NumberSelector(
+                        NumberSelectorConfig(
+                            min=-100,
+                            max=100,
+                            step=0.1,
+                            mode=NumberSelectorMode.BOX,
+                            unit_of_measurement="°C",
+                        ),
+                    ),
+                    vol.Required(
+                        "target", default=current.get("target", "custom")
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=["minimum", "maximum", "custom"],
+                            translation_key="temperature_rule_target",
+                        ),
+                    ),
+                    vol.Required(
+                        "kelvin", default=current.get("kelvin", 2700)
+                    ): NumberSelector(
+                        NumberSelectorConfig(
+                            min=1000,
+                            max=10000,
+                            step=1,
+                            mode=NumberSelectorMode.BOX,
+                            unit_of_measurement="K",
+                        ),
+                    ),
+                },
+            ),
+        )
+
+    async def async_step_temperature_attribute(self, user_input=None):
+        """Select a property of the previously chosen entity."""
+        shared, rule = self._pending_temperature_rule
+        if user_input is not None:
+            rule["attribute"] = user_input["attribute"]
+            return await self._save_temperature_rule(shared, rule)
+
+        suggested = self._suggested_temperature_attribute
+        attribute = (
+            vol.Required("attribute", default=suggested)
+            if suggested
+            else vol.Required("attribute")
+        )
+        return self.async_show_form(
+            step_id="temperature_attribute",
+            data_schema=vol.Schema(
+                {
+                    attribute: AttributeSelector(
+                        AttributeSelectorConfig(entity_id=rule["entity_id"])
+                    )
+                },
+            ),
+        )
+
+    async def _save_temperature_rule(self, shared, rule):
+        """Keep local rules independent from the shared configuration."""
+        options = dict(self.config_entry.options)
+        if shared:
+            rules = await async_temperature_rules(self.hass)
+            await rules.async_set_shared(rule, shared=True)
+        elif rule is None:
+            options.pop(CONF_TEMPERATURE_RULE, None)
+        else:
+            options[CONF_TEMPERATURE_RULE] = rule
+        return self.async_create_entry(title="", data=options)
 
     async def async_step_adaptive(self, user_input: dict[str, Any] | None = None):
         """Handle options flow with collapsible sections."""
@@ -179,8 +327,9 @@ class OptionsFlowHandler(DayNightOptionsFlow):
             flat_input = self._flatten_section_input(user_input)
             validate_options(flat_input, errors)
             if not errors:
-                if CONF_DAY_NIGHT in conf.options:
-                    flat_input[CONF_DAY_NIGHT] = conf.options[CONF_DAY_NIGHT]
+                for key in (CONF_DAY_NIGHT, CONF_TEMPERATURE_RULE):
+                    if key in conf.options:
+                        flat_input[key] = conf.options[key]
                 return self.async_create_entry(title="", data=flat_input)
             data.update(flat_input)
             form_data.update(flat_input)
