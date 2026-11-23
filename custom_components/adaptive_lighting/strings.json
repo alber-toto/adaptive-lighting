@@ -1,11 +1,5 @@
 {
   "selector": {
-    "temperature_rule_comparison": {
-      "options": {
-        "below": "Below",
-        "at_least": "At or above"
-      }
-    },
     "temperature_rule_target": {
       "options": {
         "minimum": "Profile minimum",
@@ -17,7 +11,6 @@
       "options": {
         "on": "On",
         "off": "Off",
-        "off_always": "Off even at maximum",
         "inherit": "Inherit zone setting",
         "keep": "Keep current on/off state"
       }
@@ -60,19 +53,32 @@
       },
       "temperature_rule": {
         "title": "Color temperature rule",
-        "description": "Fix the color temperature while the condition is met. Leave the entity empty to disable the rule.",
+        "description": "For example, keep the lights warm whenever the outdoor temperature is 20 °C or lower.",
         "data": {
           "shared": "Share with all profiles",
           "entity_id": "Temperature entity",
           "read_attribute": "Read a specific attribute",
-          "comparison": "When the reading is",
-          "threshold": "Temperature threshold",
-          "target": "Use this color temperature",
-          "kelvin": "Custom color temperature"
+          "attribute": "Entity attribute"
         },
-        "data_description": {
-          "shared": "When turned off, every profile returns to its own saved rule.",
-          "kelvin": "Used only when Custom temperature is selected."
+        "sections": {
+          "lower": {
+            "name": "At or below",
+            "data": {
+              "enabled": "Enable",
+              "threshold": "Temperature threshold",
+              "target": "Use this color temperature",
+              "kelvin": "Custom color temperature"
+            }
+          },
+          "upper": {
+            "name": "At or above",
+            "data": {
+              "enabled": "Enable",
+              "threshold": "Temperature threshold",
+              "target": "Use this color temperature",
+              "kelvin": "Custom color temperature"
+            }
+          }
         }
       },
       "temperature_attribute": {
@@ -245,7 +251,8 @@
       "unknown_area": "This area no longer exists.",
       "option_error": "Invalid option",
       "entity_missing": "One or more selected light entities are missing from Home Assistant",
-      "color_or_effect": "Select a color or an effect for each phase."
+      "color_or_effect": "Select a color or an effect for each phase.",
+      "temperature_source_required": "Select a temperature entity for the enabled rules."
     }
   },
   "services": {

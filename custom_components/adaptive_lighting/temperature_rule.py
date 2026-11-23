@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
 from homeassistant.const import (
     ATTR_UNIT_OF_MEASUREMENT,
@@ -20,6 +20,8 @@ from homeassistant.util.unit_conversion import TemperatureConverter
 from .const import DOMAIN
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from homeassistant.core import HomeAssistant, State
 
 CONF_TEMPERATURE_RULE = "temperature_rule"
@@ -27,15 +29,59 @@ SIGNAL_TEMPERATURE_RULE = f"{DOMAIN}_temperature_rule_changed"
 _STORE_KEY = f"{DOMAIN}.temperature_rule"
 
 
-class TemperatureRule(TypedDict):
-    """An entity reading, a threshold in Celsius and a color temperature target."""
+type TemperatureDirection = Literal["lower", "upper"]
+TEMPERATURE_DIRECTIONS: tuple[TemperatureDirection, ...] = ("lower", "upper")
 
-    entity_id: str
-    attribute: NotRequired[str]
-    comparison: Literal["below", "at_least"]
+
+class TemperatureLimit(TypedDict):
+    """One independently enabled threshold and its color temperature."""
+
+    enabled: bool
     threshold: float
     target: Literal["minimum", "maximum", "custom"]
     kelvin: int
+
+
+class TemperatureRule(TypedDict, total=False):
+    """Source and threshold settings for a profile or the shared rule."""
+
+    entity_id: str
+    attribute: str
+    lower: TemperatureLimit
+    upper: TemperatureLimit
+
+
+def normalize_temperature_rule(
+    stored: Mapping[str, Any] | None,
+) -> TemperatureRule | None:
+    """Read the previous single-rule format without losing the source or target."""
+    if stored is None or "comparison" not in stored:
+        return cast("TemperatureRule | None", stored)
+
+    limit = TemperatureLimit(
+        enabled=True,
+        threshold=stored["threshold"],
+        target=stored["target"],
+        kelvin=stored.get("kelvin", 2700),
+    )
+    rule = TemperatureRule(entity_id=stored["entity_id"])
+    if attribute := stored.get("attribute"):
+        rule["attribute"] = attribute
+    if stored["comparison"] == "below":
+        rule["lower"] = limit
+    else:
+        rule["upper"] = limit
+    return rule
+
+
+def active_temperature_entity(rule: TemperatureRule | None) -> str | None:
+    """Return the source only when at least one threshold is enabled."""
+    if rule and any(
+        rule.get(direction) and rule[direction]["enabled"]
+        for direction in TEMPERATURE_DIRECTIONS
+    ):
+        return rule.get("entity_id")
+    return None
 
 
 class SharedTemperatureSettings(TypedDict):
@@ -58,9 +104,12 @@ class TemperatureRules:
         """Load once, even when profiles are set up concurrently."""
         async with self._lock:
             if self._settings is None:
-                self._settings = await self._store.async_load() or {
-                    "shared": False,
-                    "rule": None,
+                stored = await self._store.async_load()
+                self._settings = {
+                    "shared": stored["shared"] if stored else False,
+                    "rule": normalize_temperature_rule(stored["rule"])
+                    if stored
+                    else None,
                 }
 
     @property
@@ -95,16 +144,16 @@ async def async_temperature_rules(hass: HomeAssistant) -> TemperatureRules:
     return rules
 
 
-def temperature_rule_matches(
+def temperature_target(
     hass: HomeAssistant, rule: TemperatureRule, state: State | None
-) -> bool:
-    """Compare a valid state or attribute with the Celsius threshold."""
+) -> TemperatureLimit | None:
+    """Return the enabled matching limit, using the lower limit on overlap."""
     if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-        return False
+        return None
     attribute = rule.get("attribute")
     raw = state.attributes.get(attribute) if attribute else state.state
     if isinstance(raw, bool):
-        return False
+        return None
     unit = (
         (
             state.attributes.get("temperature_unit")
@@ -119,11 +168,19 @@ def temperature_rule_matches(
             float(raw), unit, UnitOfTemperature.CELSIUS
         )
     except (TypeError, ValueError, HomeAssistantError):
-        return False
+        return None
     if not math.isfinite(celsius):
-        return False
-    return (
-        celsius < rule["threshold"]
-        if rule["comparison"] == "below"
-        else celsius >= rule["threshold"]
-    )
+        return None
+    if (
+        (lower := rule.get("lower"))
+        and lower["enabled"]
+        and celsius <= lower["threshold"]
+    ):
+        return lower
+    if (
+        (upper := rule.get("upper"))
+        and upper["enabled"]
+        and celsius >= upper["threshold"]
+    ):
+        return upper
+    return None

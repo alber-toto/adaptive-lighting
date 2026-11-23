@@ -71,7 +71,7 @@ wheels = [
 
 [[package]]
 name = "adaptive-lighting"
-version = "1.32.2"
+version = "1.32.3"
 source = { editable = "." }
 
 [package.dev-dependencies]

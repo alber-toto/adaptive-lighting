@@ -1,11 +1,5 @@
 {
   "selector": {
-    "temperature_rule_comparison": {
-      "options": {
-        "below": "Inferior a",
-        "at_least": "Igual o superior a"
-      }
-    },
     "temperature_rule_target": {
       "options": {
         "minimum": "Mínima del perfil",
@@ -17,7 +11,6 @@
       "options": {
         "on": "Encendida",
         "off": "Apagada",
-        "off_always": "Apagada incluso al máximo",
         "inherit": "Heredar el ajuste de la zona",
         "keep": "Mantener el estado actual"
       }
@@ -40,19 +33,32 @@
       },
       "temperature_rule": {
         "title": "Regla de temperatura de color",
-        "description": "Fija la temperatura de color mientras se cumple la condición. Deja la entidad vacía para desactivar la regla.",
+        "description": "Por ejemplo, si fuera hace 20 °C o menos, puedes mantener las luces en un tono cálido.",
         "data": {
           "shared": "Compartir con todos los perfiles",
           "entity_id": "Entidad de temperatura",
           "read_attribute": "Leer un atributo concreto",
-          "comparison": "Cuando la lectura sea",
-          "threshold": "Umbral de temperatura",
-          "target": "Temperatura de color que se aplicará",
-          "kelvin": "Temperatura de color personalizada"
+          "attribute": "Atributo de la entidad"
         },
-        "data_description": {
-          "shared": "Al desactivarlo, cada perfil recupera su regla individual guardada.",
-          "kelvin": "Solo se aplica si eliges Temperatura personalizada."
+        "sections": {
+          "lower": {
+            "name": "Igual o inferior a",
+            "data": {
+              "enabled": "Activar",
+              "threshold": "Umbral de temperatura",
+              "target": "Temperatura de color que se aplicará",
+              "kelvin": "Temperatura de color personalizada"
+            }
+          },
+          "upper": {
+            "name": "Igual o superior a",
+            "data": {
+              "enabled": "Activar",
+              "threshold": "Umbral de temperatura",
+              "target": "Temperatura de color que se aplicará",
+              "kelvin": "Temperatura de color personalizada"
+            }
+          }
         }
       },
       "temperature_attribute": {
@@ -197,7 +203,8 @@
       "unknown_area": "Esta área ya no existe.",
       "option_error": "Opción no válida",
       "entity_missing": "Una o más entidades de luz seleccionadas no se encuentran en Home Assistant",
-      "color_or_effect": "Elige un color o un efecto para cada franja."
+      "color_or_effect": "Elige un color o un efecto para cada franja.",
+      "temperature_source_required": "Selecciona una entidad para las reglas activas."
     }
   },
   "services": {

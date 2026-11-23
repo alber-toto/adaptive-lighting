@@ -156,8 +156,6 @@ from .const import (
 )
 from .day_night import (
     CONF_DAY_NIGHT,
-    OFF_POWER_STATES,
-    POWER_OFF_ALWAYS,
     DayNightSettings,
     Phase,
     light_settings,
@@ -174,10 +172,11 @@ from .helpers import (
 from .temperature_rule import (
     CONF_TEMPERATURE_RULE,
     SIGNAL_TEMPERATURE_RULE,
-    TemperatureRule,
     TemperatureRules,
+    active_temperature_entity,
     async_temperature_rules,
-    temperature_rule_matches,
+    normalize_temperature_rule,
+    temperature_target,
 )
 
 if TYPE_CHECKING:
@@ -929,9 +928,8 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         self._pending_effects: dict[str, CALLBACK_TYPE] = {}
         self._day_night_lock = asyncio.Lock()
         self._temperature_rules = temperature_rules
-        self._personal_temperature_rule: TemperatureRule | None = data.pop(
-            CONF_TEMPERATURE_RULE,
-            None,
+        self._personal_temperature_rule = normalize_temperature_rule(
+            data.pop(CONF_TEMPERATURE_RULE, None),
         )
         self._cancel_temperature_sensor: CALLBACK_TYPE = lambda: None
         self.lights: list[str] = []
@@ -1176,10 +1174,11 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         """Listen to the source of whichever rule is currently active."""
         self._cancel_temperature_sensor()
         self._cancel_temperature_sensor = lambda: None
-        if rule := self._temperature_rules.effective(self._personal_temperature_rule):
+        rule = self._temperature_rules.effective(self._personal_temperature_rule)
+        if entity_id := active_temperature_entity(rule):
             self._cancel_temperature_sensor = async_track_state_change_event(
                 self.hass,
-                rule["entity_id"],
+                entity_id,
                 self._async_temperature_sensor_changed,
             )
 
@@ -1197,9 +1196,9 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         if (
             self.is_on
             and rule is not None
-            and rule["entity_id"] == event.data["entity_id"]
-            and temperature_rule_matches(self.hass, rule, event.data["old_state"])
-            != temperature_rule_matches(self.hass, rule, event.data["new_state"])
+            and rule.get("entity_id") == event.data["entity_id"]
+            and temperature_target(self.hass, rule, event.data["old_state"])
+            != temperature_target(self.hass, rule, event.data["new_state"])
         ):
             await self._async_update_at_interval_action()
 
@@ -1482,7 +1481,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
 
         if phase is not None and self._day_night is not None:
             style = light_settings(self._day_night, phase, light)
-            if style.get("power") not in OFF_POWER_STATES and (
+            if style.get("power") != STATE_OFF and (
                 "rgb_color" in style or "effect" in style
             ):
                 adapt_color = False
@@ -1520,16 +1519,19 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         rule = self._temperature_rules.effective(self._personal_temperature_rule)
         if (
             not sleep
-            and rule is not None
-            and temperature_rule_matches(
-                self.hass, rule, self.hass.states.get(rule["entity_id"])
+            and rule
+            and (entity_id := active_temperature_entity(rule))
+            and (
+                target := temperature_target(
+                    self.hass, rule, self.hass.states.get(entity_id)
+                )
             )
         ):
             fixed = {
                 "minimum": solar.min_color_temp,
                 "maximum": solar.max_color_temp,
-                "custom": rule["kelvin"],
-            }[rule["target"]]
+                "custom": target["kelvin"],
+            }[target["target"]]
             solar = replace(solar, min_color_temp=fixed, max_color_temp=fixed)
         return solar.get_settings(sleep, transition)
 
@@ -1582,10 +1584,10 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         day = light_settings(self._day_night, "day", light)
         night = light_settings(self._day_night, "night", light)
         active = day if phase == "day" else night
-        if active.get("power") in OFF_POWER_STATES:
+        if active.get("power") == STATE_OFF:
             # An individual light turned on by the user can still adapt normally.
             return current
-        if any(style.get("power") in OFF_POWER_STATES for style in (day, night)):
+        if day.get("power") == STATE_OFF or night.get("power") == STATE_OFF:
             return active.get("brightness", current)
         if "brightness" not in day and "brightness" not in night:
             return current
@@ -1624,26 +1626,17 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
                 if (state := self.hass.states.get(light)) is not None
                 and state.state in (STATE_ON, STATE_OFF)
             ]
-            power = {
-                state.entity_id: light_settings(settings, phase, state.entity_id).get(
-                    "power",
-                )
-                for state in states
-            }
             desired = [
                 state
                 for state in states
-                if power[state.entity_id] not in OFF_POWER_STATES
+                if light_settings(settings, phase, state.entity_id).get("power")
+                != STATE_OFF
             ]
             manual_override = mode == "turn_on" and not desired
             if manual_override:
                 # A phase can intentionally turn off the entire zone. The on button
                 # must still provide light when explicitly requested.
-                desired = [
-                    state
-                    for state in states
-                    if power[state.entity_id] != POWER_OFF_ALWAYS
-                ]
+                desired = states
             maximum = (
                 mode == "turn_on"
                 and bool(desired)
@@ -1700,11 +1693,8 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             pending_effect()
         context = self.create_context("day_night", parent=parent)
 
-        power = style.get("power")
-        if (
-            mode == "turn_off"
-            or power == POWER_OFF_ALWAYS
-            or (power == STATE_OFF and not maximum and mode != "manual_on")
+        if mode == "turn_off" or (
+            style.get("power") == STATE_OFF and not maximum and mode != "manual_on"
         ):
             if is_lit:
                 data: dict[str, Any] = {ATTR_ENTITY_ID: light}
