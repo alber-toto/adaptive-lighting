@@ -4,7 +4,10 @@ import json
 from datetime import UTC, datetime, timedelta
 
 from homeassistant.components.adaptive_lighting.const import DOMAIN
-from homeassistant.components.adaptive_lighting.day_night import CONF_DAY_NIGHT
+from homeassistant.components.adaptive_lighting.day_night import (
+    CONF_DAY_NIGHT,
+    POWER_OFF_ALWAYS,
+)
 from homeassistant.components.light import ATTR_EFFECT, LightEntityFeature
 from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.data_entry_flow import FlowResultType
@@ -117,13 +120,17 @@ async def test_day_night_editor_round_trip(hass):
     night_fields = result["data_schema"].schema["night"].schema.schema
     assert "effect" not in night_fields
     assert "rgb_color" not in night_fields
+    assert POWER_OFF_ALWAYS in night_fields["power"].config["options"]
     await _submit(
         hass,
         result,
-        {"day": {"power": "inherit"}, "night": {"power": "off"}},
+        {
+            "day": {"power": "inherit"},
+            "night": {"power": POWER_OFF_ALWAYS, "brightness": 40},
+        },
     )
     assert entry.options[CONF_DAY_NIGHT]["exceptions"]["light.left"]["night"] == {
-        "power": "off",
+        "power": POWER_OFF_ALWAYS,
     }
 
     result = await _open_settings(hass, entry, "day_night_lights")
@@ -179,6 +186,9 @@ async def _test_lights(hass, calls):
     hass.services.async_register("light", "turn_off", apply)
     for light in ("light.left", "light.right", "light.shapes", "light.strip"):
         hass.states.async_set(light, "off", attrs)
+    hass.states.async_set(
+        "light.extractor", "off", {"supported_color_modes": ["onoff"]}
+    )
 
 
 async def test_solar_and_switch_action_share_settings(hass, freezer):
@@ -192,7 +202,13 @@ async def test_solar_and_switch_action_share_settings(hass, freezer):
         title="Main floor",
         data={"name": "Main floor"},
         options={
-            "lights": ["light.left", "light.right", "light.shapes", "light.strip"],
+            "lights": [
+                "light.left",
+                "light.right",
+                "light.shapes",
+                "light.strip",
+                "light.extractor",
+            ],
             "sunrise_time": "08:00:00",
             "sunset_time": "20:00:00",
             "transition": 10,
@@ -204,6 +220,7 @@ async def test_solar_and_switch_action_share_settings(hass, freezer):
                 "night": {"power": "on", "brightness": 30},
                 "exceptions": {
                     "light.left": {"night": {"power": "off"}},
+                    "light.extractor": {"night": {"power": POWER_OFF_ALWAYS}},
                     "light.right": {"night": {"brightness": 50}},
                     "light.shapes": {
                         "day": {"effect": "TV Simulation"},
@@ -249,6 +266,8 @@ async def test_solar_and_switch_action_share_settings(hass, freezer):
     )
     await hass.async_block_till_done()
     assert hass.states.get("light.left").attributes["brightness"] == 255
+    assert hass.states.get("light.right").attributes["brightness"] == 255
+    assert hass.states.is_state("light.extractor", "off")
 
     await hass.services.async_call(
         DOMAIN,
@@ -264,6 +283,7 @@ async def test_solar_and_switch_action_share_settings(hass, freezer):
     await hass.async_block_till_done()
     assert hass.states.get("light.left").state == "on"
     assert hass.states.get("light.left").attributes["transition"] == 10
+    assert hass.states.is_state("light.extractor", "on")
 
     sunset = datetime(2026, 1, 11, 20, tzinfo=UTC)
     freezer.move_to(sunset)
@@ -272,6 +292,7 @@ async def test_solar_and_switch_action_share_settings(hass, freezer):
     assert hass.states.get("light.left").state == "off"
     assert hass.states.get("light.left").attributes["transition"] == 10
     assert hass.states.get("light.shapes").attributes["effect"] == "Night"
+    assert hass.states.is_state("light.extractor", "off")
 
 
 async def test_on_button_can_override_a_phase_with_all_lights_off(hass, freezer):
@@ -285,14 +306,16 @@ async def test_on_button_can_override_a_phase_with_all_lights_off(hass, freezer)
         title="Kitchen",
         data={"name": "Kitchen"},
         options={
-            "lights": ["light.left", "light.right"],
+            "lights": ["light.left", "light.right", "light.extractor"],
             "sunrise_time": "08:00:00",
             "sunset_time": "20:00:00",
             CONF_DAY_NIGHT: {
                 "area": None,
                 "day": {"power": "off"},
                 "night": {"power": "on", "brightness": 30},
-                "exceptions": {},
+                "exceptions": {
+                    "light.extractor": {"day": {"power": POWER_OFF_ALWAYS}},
+                },
             },
         },
     )
@@ -308,6 +331,7 @@ async def test_on_button_can_override_a_phase_with_all_lights_off(hass, freezer)
     )
     assert hass.states.is_state("light.left", "on")
     assert hass.states.is_state("light.right", "on")
+    assert hass.states.is_state("light.extractor", "off")
 
     await hass.services.async_call(
         DOMAIN,

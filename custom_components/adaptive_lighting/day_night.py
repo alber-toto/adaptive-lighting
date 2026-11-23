@@ -28,6 +28,8 @@ type Phase = Literal["day", "night"]
 PHASES: tuple[Phase, ...] = ("day", "night")
 _KEEP = "keep"
 _INHERIT = "inherit"
+POWER_OFF_ALWAYS = "off_always"
+OFF_POWER_STATES = frozenset({"off", POWER_OFF_ALWAYS})
 _POWER_OPTIONS = [_KEEP, "on", "off"]
 
 
@@ -95,7 +97,11 @@ def _phase_section(
     effects: list[str] | None = None,
 ) -> data_entry_flow.section:
     """Build the Home Assistant fields for one phase."""
-    power = _POWER_OPTIONS if effects is None else [_INHERIT, *_POWER_OPTIONS]
+    power = (
+        _POWER_OPTIONS
+        if effects is None
+        else [_INHERIT, *_POWER_OPTIONS, POWER_OFF_ALWAYS]
+    )
     fields: dict[Any, Any] = {
         vol.Required("power", default=values.get("power", power[0])): SelectSelector(
             SelectSelectorConfig(options=power, translation_key="day_night_power"),
@@ -118,7 +124,7 @@ def _phase_settings(values: dict[str, Any]) -> LightSettings:
     result: LightSettings = {}
     if values["power"] != _INHERIT:
         result["power"] = values["power"]
-    if values["power"] != "off":
+    if values["power"] not in OFF_POWER_STATES:
         if "brightness" in values:
             result["brightness"] = round(values["brightness"])
         if "rgb_color" in values:
@@ -237,7 +243,7 @@ class DayNightOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             if any(
                 {"rgb_color", "effect"} <= user_input[phase].keys()
-                and user_input[phase]["power"] != "off"
+                and user_input[phase]["power"] not in OFF_POWER_STATES
                 for phase in PHASES
             ):
                 errors["base"] = "color_or_effect"

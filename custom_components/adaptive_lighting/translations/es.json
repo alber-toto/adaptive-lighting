@@ -4,6 +4,7 @@
       "options": {
         "on": "Encendida",
         "off": "Apagada",
+        "off_always": "Apagada incluso al máximo",
         "inherit": "Heredar el ajuste de la zona",
         "keep": "Mantener el estado actual"
       }

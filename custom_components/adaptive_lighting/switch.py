@@ -155,6 +155,8 @@ from .const import (
 )
 from .day_night import (
     CONF_DAY_NIGHT,
+    OFF_POWER_STATES,
+    POWER_OFF_ALWAYS,
     DayNightSettings,
     Phase,
     light_settings,
@@ -1504,10 +1506,10 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         day = light_settings(self._day_night, "day", light)
         night = light_settings(self._day_night, "night", light)
         active = day if phase == "day" else night
-        if active.get("power") == STATE_OFF:
+        if active.get("power") in OFF_POWER_STATES:
             # An individual light turned on by the user can still adapt normally.
             return current
-        if day.get("power") == STATE_OFF or night.get("power") == STATE_OFF:
+        if any(style.get("power") in OFF_POWER_STATES for style in (day, night)):
             return active.get("brightness", current)
         if "brightness" not in day and "brightness" not in night:
             return current
@@ -1546,17 +1548,26 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
                 if (state := self.hass.states.get(light)) is not None
                 and state.state in (STATE_ON, STATE_OFF)
             ]
+            power = {
+                state.entity_id: light_settings(settings, phase, state.entity_id).get(
+                    "power",
+                )
+                for state in states
+            }
             desired = [
                 state
                 for state in states
-                if light_settings(settings, phase, state.entity_id).get("power")
-                != STATE_OFF
+                if power[state.entity_id] not in OFF_POWER_STATES
             ]
             manual_override = mode == "turn_on" and not desired
             if manual_override:
                 # A phase can intentionally turn off the entire zone. The on button
                 # must still provide light when explicitly requested.
-                desired = states
+                desired = [
+                    state
+                    for state in states
+                    if power[state.entity_id] != POWER_OFF_ALWAYS
+                ]
             maximum = (
                 mode == "turn_on"
                 and bool(desired)
@@ -1613,8 +1624,11 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             pending_effect()
         context = self.create_context("day_night", parent=parent)
 
-        if mode == "turn_off" or (
-            style.get("power") == STATE_OFF and not maximum and mode != "manual_on"
+        power = style.get("power")
+        if (
+            mode == "turn_off"
+            or power == POWER_OFF_ALWAYS
+            or (power == STATE_OFF and not maximum and mode != "manual_on")
         ):
             if is_lit:
                 data: dict[str, Any] = {ATTR_ENTITY_ID: light}

@@ -4,6 +4,7 @@
       "options": {
         "on": "On",
         "off": "Off",
+        "off_always": "Off even at maximum",
         "inherit": "Inherit zone setting",
         "keep": "Keep current on/off state"
       }
