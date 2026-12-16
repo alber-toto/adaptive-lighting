@@ -5751,3 +5751,60 @@ async def test_shared_profiles_keep_independent_sun_schedules(
     noon = hass.states.get(ENTITY_LIGHT_1)
     assert noon.attributes[ATTR_BRIGHTNESS] == 77
     assert noon.attributes[ATTR_COLOR_TEMP_KELVIN] > 2000
+
+
+@pytest.mark.parametrize("target", ["entities", "group", "area"])
+@pytest.mark.parametrize("split", [False, True])
+async def test_day_night_first_command_per_light(hass, target, split, cleanup):
+    """Apply each member's brightness at power-on, before state listeners run."""
+    lights = await setup_lights(hass, with_group=True)
+    members = ["light.light_4", "light.light_5"]
+    _, switch = await setup_switch(
+        hass,
+        {
+            CONF_LIGHTS: members,
+            CONF_INTERCEPT: True,
+            CONF_MULTI_LIGHT_INTERCEPT: True,
+            CONF_INITIAL_TRANSITION: 0,
+            CONF_SEPARATE_TURN_ON_COMMANDS: split,
+            "day_night": {
+                "area": None,
+                "day": {"power": "on", "brightness": 20},
+                "night": {"power": "on", "brightness": 20},
+                "exceptions": {
+                    members[1]: {
+                        "day": {"brightness": 80},
+                        "night": {"brightness": 80},
+                    },
+                },
+            },
+        },
+    )
+    with contextlib.ExitStack() as stack:
+        commands = [
+            stack.enter_context(
+                patch.object(light, "async_turn_on", wraps=light.async_turn_on),
+            )
+            for light in lights[2:5]
+        ]
+        if target == "area":
+            mock_area_registry(hass)
+            registry = entity_registry.async_get(hass)
+            for entity_id in members:
+                registry.async_update_entity(entity_id, area_id="test-area")
+            data = {ATTR_AREA_ID: "test-area"}
+        elif target == "group":
+            data = {ATTR_ENTITY_ID: "light.light_group"}
+        else:
+            data = {ATTR_ENTITY_ID: [*members, ENTITY_LIGHT_3]}
+        await hass.services.async_call(LIGHT_DOMAIN, SERVICE_TURN_ON, data, blocking=True)
+        await asyncio.gather(*switch.manager.adaptation_tasks)
+        await hass.async_block_till_done()
+        if target == "entities":
+            assert hass.states.is_state(ENTITY_LIGHT_3, STATE_ON)
+            assert commands[0].call_count == 1
+            assert ATTR_BRIGHTNESS not in commands[0].call_args.kwargs
+        assert [
+            command.call_args_list[0].kwargs.get(ATTR_BRIGHTNESS)
+            for command in commands[1:]
+        ] == [51, 204]

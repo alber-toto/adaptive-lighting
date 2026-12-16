@@ -2476,13 +2476,6 @@ class AdaptiveLightingManager:
         single_switch_with_multiple_lights = (
             len(switch_to_eids) == 1 and len(next(iter(switch_to_eids.values()))) > 1
         )
-        if any(
-            switch._day_night is not None and len(targets) > 1
-            for switch, targets in switch_to_eids.items()
-        ):
-            # A shared intercept uses the first light's values for all members.
-            # Let the regular per-light state listeners handle these targets.
-            return {}, entity_ids
         switch_without_multi_light_intercept = not all(mli)
         if more_than_one_switch and switch_without_multi_light_intercept:
             _LOGGER.warning(
@@ -2510,7 +2503,7 @@ class AdaptiveLightingManager:
         self,
         call: ServiceCall,
         service_data: ServiceData,
-    ) -> None:
+    ) -> list[ServiceData] | None:
         """Intercept `light.turn_on` and `light.toggle` service calls and adapt them.
 
         It is possible that the calls are made for multiple lights at once,
@@ -2546,10 +2539,10 @@ class AdaptiveLightingManager:
         if is_our_context(call.context) and not is_skipped_hash:
             # Don't adapt our own service calls, but do re-adapt calls that
             # were skipped by us
-            return
+            return None
 
         if has_effect_attribute(service_data[CONF_PARAMS]):
-            return
+            return None
 
         _LOGGER.debug(
             "(1) _service_interceptor_turn_on_handler: call='%s', service_data='%s'",
@@ -2595,6 +2588,31 @@ class AdaptiveLightingManager:
             service_data[ATTR_ENTITY_ID] = entity_ids
             return service_data
 
+        # A single payload would apply the first member's settings to every
+        # light. Prepare all members before dispatching any of them.
+        if any(
+            switch._day_night is not None and len(targets) > 1
+            for switch, targets in switch_to_eids.items()
+        ):
+            payloads = []
+            for switch, targets in switch_to_eids.items():
+                for eid in dict.fromkeys(targets):
+                    data = modify_service_data(deepcopy(service_data), [eid])
+                    await self._service_interceptor_turn_on_single_light_handler(
+                        entity_ids=[eid],
+                        switch=switch,
+                        transition=data[CONF_PARAMS].get(
+                            ATTR_TRANSITION,
+                            switch.initial_transition,
+                        ),
+                        call=call,
+                        data=data,
+                    )
+                    payloads.append(data)
+            if skipped:
+                payloads.append(modify_service_data(service_data_copy, skipped))
+            return payloads
+
         # Intercept the call for first switch and call _adapt_light for the rest
         has_intercepted = False  # Can only intercept a turn_on call once
         for switch, _entity_ids in switch_to_eids.items():
@@ -2638,7 +2656,7 @@ class AdaptiveLightingManager:
         if skipped:
             if not has_intercepted:
                 assert set(skipped) == set(entity_ids)
-                return  # The call will be intercepted with the original data
+                return None  # The call will be intercepted with the original data
             # Call light turn_on service for skipped entities
             context = self.create_context("skipped", parent=call.context)
             _LOGGER.debug(
@@ -2655,6 +2673,7 @@ class AdaptiveLightingManager:
                 blocking=True,
                 context=context,
             )
+        return None
 
     async def _service_interceptor_turn_on_single_light_handler(
         self,
